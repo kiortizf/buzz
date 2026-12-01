@@ -149,6 +149,15 @@ fn profile_content(event: &serde_json::Value) -> serde_json::Map<String, serde_j
         .unwrap_or_default()
 }
 
+fn exact_profile_name(event: &serde_json::Value, query: &str) -> bool {
+    let p = profile_content(event);
+    ["name", "display_name"].iter().any(|k| {
+        p.get(*k)
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case(query))
+    })
+}
+
 fn name_search_profiles(events: &[serde_json::Value], query: &str) -> Vec<serde_json::Value> {
     let lower_query = query.to_ascii_lowercase();
     events
@@ -298,28 +307,55 @@ async fn search_by_name(
 
     let owner = resolve_owner(client, owner)?;
     let profiles = if let Some(owner) = owner {
-        let pubkeys = owned_agent_pubkeys_by_name(client, &owner, query).await?;
-        if pubkeys.is_empty() {
-            println!("[]");
-            return Ok(());
+        let managed = owned_agent_pubkeys_by_name(client, &owner, query).await?;
+        let archived = super::agents::fetch_archived_snapshot(client).await?;
+        // Managed records are aliases, not an exhaustive workspace directory.
+        // Search only discovers candidates; a historical hit is not the current profile.
+        let hits = client
+            .query_all_bounded(serde_json::json!({"kinds":[0],"search":query}), 500)
+            .await?;
+        let mut keys = managed.clone();
+        keys.extend(
+            hits.iter()
+                .filter(|hit| {
+                    exact_profile_name(hit, query) && owner_verification(hit, &owner) == "verified"
+                })
+                .filter_map(|hit| hit["pubkey"].as_str().map(str::to_owned)),
+        );
+        keys.sort();
+        keys.dedup();
+        keys.retain(|k| !archived.contains(k));
+        let mut profiles = Vec::new();
+        for key in keys {
+            let events: Vec<serde_json::Value> = if PublicKey::parse(&key).is_ok() {
+                let raw = client
+                    .query(&serde_json::json!({"kinds":[0],"authors":[key],"limit":1}))
+                    .await?;
+                serde_json::from_str(&raw)
+                    .map_err(|e| CliError::Other(format!("invalid profile response: {e}")))?
+            } else {
+                Vec::new()
+            };
+            if !managed.contains(&key)
+                && !events.first().is_some_and(|e| {
+                    e["pubkey"].as_str() == Some(key.as_str())
+                        && e["kind"] == 0
+                        && exact_profile_name(e, query)
+                        && owner_verification(e, &owner) == "verified"
+                        && serde_json::from_value::<nostr::Event>(e.clone())
+                            .is_ok_and(|signed| signed.verify().is_ok())
+                })
+            {
+                continue;
+            }
+            profiles.extend(owner_scoped_profiles(
+                &events,
+                &[key],
+                &owner,
+                &effective_owner(client),
+            ));
         }
-        let valid_pubkeys: Vec<&String> = pubkeys
-            .iter()
-            .filter(|pubkey| PublicKey::parse(pubkey.as_str()).is_ok())
-            .collect();
-        let events = if valid_pubkeys.is_empty() {
-            Vec::new()
-        } else {
-            let filter = serde_json::json!({
-                "kinds": [0],
-                "authors": valid_pubkeys,
-                "limit": valid_pubkeys.len(),
-            });
-            let raw = client.query(&filter).await?;
-            serde_json::from_str(&raw)
-                .map_err(|e| CliError::Other(format!("failed to parse response: {e}")))?
-        };
-        owner_scoped_profiles(&events, &pubkeys, &owner, &effective_owner(client))
+        profiles
     } else {
         let filter = serde_json::json!({
             "kinds": [0],
